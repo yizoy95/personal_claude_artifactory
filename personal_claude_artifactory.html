@@ -45,6 +45,15 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sa
 .btn-sm { padding: 5px 11px; font-size: .76rem; border-radius: 7px; }
 .btn-icon { padding: 7px 9px; }
 
+/* Sync badge */
+.sync-badge { display: inline-flex; align-items: center; gap: 6px; font-size: .76rem; font-weight: 600; padding: 5px 12px; border-radius: 7px; cursor: pointer; border: 1px solid transparent; transition: all .15s; white-space: nowrap; user-select: none; }
+.sync-ok   { background: var(--green-light); color: #059669; border-color: #a7f3d0; }
+.sync-err  { background: var(--red-light);   color: var(--red); border-color: #fca5a5; }
+.sync-idle { background: #f1f5f9; color: var(--text-secondary); border-color: var(--border); }
+.sync-ok:hover   { background: #bbf7d0; }
+.sync-err:hover  { background: #fecaca; }
+.sync-idle:hover { background: #e2e8f0; color: var(--text-primary); }
+
 /* Grid */
 .grid { display: grid; gap: 20px; }
 .grid-4 { grid-template-columns: repeat(4, 1fr); }
@@ -184,6 +193,10 @@ input:focus { border-color: var(--accent); background: #fff; }
     <div class="data-actions">
       <button class="btn btn-ghost btn-sm" onclick="exportData()">⬇ Export</button>
       <label class="btn btn-ghost btn-sm" style="cursor:pointer">⬆ Import<input type="file" accept=".json" onchange="importData(event)" style="display:none"></label>
+    </div>
+    <div class="data-divider"></div>
+    <div id="sync-badge" class="sync-badge sync-idle" onclick="handleSyncClick()" title="Click to link a Desktop file for real-time auto-sync">
+      <span id="sync-label">☁ Link Desktop File</span>
     </div>
     <div class="data-divider"></div>
     <button class="btn btn-primary" onclick="openModal(null)">＋ Add Week</button>
@@ -418,6 +431,7 @@ function loadEntries() {
 }
 function saveEntries(entries) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
+  syncToFile();
 }
 
 let entries = loadEntries() || JSON.parse(JSON.stringify(SEED));
@@ -936,6 +950,132 @@ function toast(msg, icon = 'ℹ️') {
   setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 300); }, 3000);
 }
 
+// ─── File System Access API — real-time Desktop sync ─────────────────────────
+const IDB_NAME  = 'pf_sync_v1';
+const IDB_STORE = 'handles';
+const IDB_KEY   = 'desktop_file';
+let fileHandle  = null;
+
+function openIDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = e => e.target.result.createObjectStore(IDB_STORE);
+    req.onsuccess = e => resolve(e.target.result);
+    req.onerror   = e => reject(e.target.error);
+  });
+}
+async function saveHandleToIDB(handle) {
+  const db = await openIDB();
+  await new Promise((res, rej) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(handle, IDB_KEY);
+    tx.oncomplete = res;
+    tx.onerror = e => rej(e.target.error);
+  });
+}
+async function loadHandleFromIDB() {
+  const db = await openIDB();
+  return new Promise((res, rej) => {
+    const tx  = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+    req.onsuccess = e => res(e.target.result || null);
+    req.onerror   = e => rej(e.target.error);
+  });
+}
+
+function setSyncStatus(state) {
+  const el    = document.getElementById('sync-badge');
+  const label = document.getElementById('sync-label');
+  if (!el) return;
+  el.className = 'sync-badge';
+  switch (state) {
+    case 'ok':
+      el.classList.add('sync-ok');
+      label.textContent = '● Synced to Desktop';
+      el.title = 'Auto-syncing to Desktop file · click to change file';
+      break;
+    case 'syncing':
+      el.classList.add('sync-idle');
+      label.textContent = '● Saving…';
+      break;
+    case 'error':
+      el.classList.add('sync-err');
+      label.textContent = '⚠ Sync error — click to fix';
+      el.title = 'Permission lost — click to re-authorize';
+      break;
+    default:
+      el.classList.add('sync-idle');
+      label.textContent = '☁ Link Desktop File';
+      el.title = 'Click to link a file on your Desktop for real-time auto-sync';
+  }
+}
+
+async function syncToFile() {
+  if (!fileHandle) return;
+  try {
+    setSyncStatus('syncing');
+    const perm = await fileHandle.queryPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') { setSyncStatus('error'); return; }
+    const writable = await fileHandle.createWritable();
+    await writable.write(JSON.stringify(entries, null, 2));
+    await writable.close();
+    setSyncStatus('ok');
+  } catch (e) {
+    console.error('Sync error:', e);
+    setSyncStatus('error');
+  }
+}
+
+async function linkDesktopFile() {
+  if (!window.showSaveFilePicker) {
+    toast('File sync requires Chrome — this browser is not supported', '⚠️');
+    return;
+  }
+  try {
+    const handle = await window.showSaveFilePicker({
+      suggestedName: 'finance-data.json',
+      startIn: 'desktop',
+      types: [{ description: 'JSON Data', accept: { 'application/json': ['.json'] } }],
+    });
+    fileHandle = handle;
+    await saveHandleToIDB(handle);
+    const writable = await handle.createWritable();
+    await writable.write(JSON.stringify(entries, null, 2));
+    await writable.close();
+    setSyncStatus('ok');
+    toast('Desktop file linked — every change auto-saves now', '💾');
+  } catch (e) {
+    if (e.name !== 'AbortError') { toast('Could not link file: ' + e.message, '❌'); }
+    setSyncStatus(fileHandle ? 'error' : 'unlinked');
+  }
+}
+
+async function handleSyncClick() {
+  if (!fileHandle) { await linkDesktopFile(); return; }
+  // Re-authorize a previously linked file
+  try {
+    const perm = await fileHandle.requestPermission({ mode: 'readwrite' });
+    if (perm === 'granted') { await syncToFile(); }
+    else { setSyncStatus('error'); }
+  } catch {
+    await linkDesktopFile();
+  }
+}
+
+async function initFileSync() {
+  if (!window.showSaveFilePicker) return;
+  try {
+    const handle = await loadHandleFromIDB();
+    if (!handle) { setSyncStatus('unlinked'); return; }
+    fileHandle = handle;
+    const perm = await handle.queryPermission({ mode: 'readwrite' });
+    if (perm === 'granted') { await syncToFile(); }
+    else { setSyncStatus('error'); }
+  } catch {
+    setSyncStatus('unlinked');
+  }
+}
+
 // ─── Keyboard shortcut ────────────────────────────────────────────────────────
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeModal(); closeDeleteModal(); }
@@ -944,6 +1084,7 @@ document.addEventListener('keydown', e => {
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 renderAll();
+initFileSync();
 </script>
 </body>
 </html>
